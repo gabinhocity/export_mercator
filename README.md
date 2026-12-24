@@ -171,3 +171,7 @@ L'état `IGNORE` signale une ressource facultative refusée (403) ou absente de 
 [@gabinhocity](https://github.com/gabinhocity)
 
 Projet indépendant, basé sur l'API de [Mercator](https://github.com/sourcentis/mercator).
+
+## Licence
+
+Distribué sous licence [MIT](LICENSE).
