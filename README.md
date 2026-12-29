@@ -8,16 +8,19 @@ Chaque exécution produit un **référentiel de crise consultable hors ligne** :
 ![Windows Server](https://img.shields.io/badge/Windows-Server-0078D4)
 ![Mercator API REST](https://img.shields.io/badge/Mercator-API%20REST-4F9B9F)
 
+📖 **Tutoriel pas à pas, avec une démonstration Mercator arrêté :** [Garder sa cartographie Mercator hors ligne pour le PCA](https://www.gabinhocity.eu/nis-2-cartographie-hors-ligne-mercator-pca/) (en ligne à partir du 25 janvier 2027)
+
 **Sommaire** : [Fonctions](#fonctions) · [Prérequis](#prérequis) · [Installation](#installation) · [Configuration](#configuration) · [Résultat](#résultat) · [Compte SYSTEM](#compte-system) · [Dépannage](#dépannage) · [Sécurité](#sécurité) · [Limites](#limites)
 
 ## Fonctions
 
 - Export des ressources de l'API en **JSON** (réponse brute), **CSV** et **HTML** avec recherche intégrée.
+- Page des **dépendances** : pour chaque application, ses serveurs, ses bases, ses processus, ses prestataires avec leur contact, et ses RTO et RPO.
 - Téléchargement des rapports **Word et Excel** générés par Mercator.
 - Index de crise par sauvegarde et index de l'historique.
 - Archive ZIP et suppression automatique des anciennes sauvegardes.
 - Exécution en tâche planifiée sous le compte **SYSTEM**, avec mot de passe chiffré.
-- Nouvelles tentatives en cas d'erreur réseau, d'erreur serveur ou de limite de requêtes atteinte.
+- Nouvelles tentatives en cas d'erreur réseau, d'erreur serveur ou de limite de requêtes atteinte, et reconnexion si le jeton n'est plus accepté.
 - Journal détaillé et codes de sortie exploitables par une supervision.
 
 ## Prérequis
@@ -25,6 +28,15 @@ Chaque exécution produit un **référentiel de crise consultable hors ligne** :
 - Un serveur Windows avec PowerShell 5.1 et un accès administrateur pour l'installation.
 - Une instance Mercator joignable depuis ce serveur, avec l'API active (Laravel Passport).
 - Un compte Mercator dédié, par exemple `backup-mercator`, avec la lecture des ressources à sauvegarder et l'accès aux rapports. Aucun droit d'écriture n'est nécessaire.
+
+### Droits du compte API
+
+Donner **deux rôles** au compte :
+
+1. `Auditor`, fourni avec Mercator ;
+2. un rôle à créer, par exemple `Lecture DHCP et DNS`, avec seulement `list` et `show` pour les serveurs DHCP et DNS (partie Infrastructure Logique).
+
+Le rôle `Auditor` seul ne lit pas ces deux ressources : la sauvegarde se termine alors en partiel (code `0x2`) avec deux erreurs `HTTP 403`. Constaté avec Mercator 2026.12.28.
 
 ## Installation
 
@@ -57,6 +69,10 @@ L'installateur :
 ```powershell
 Start-ScheduledTask -TaskName 'Sauvegarde Mercator'
 ```
+
+### Mettre à jour
+
+Remplacer `Backup_Mercator_Complet.ps1` par la nouvelle version, dans PowerShell ouvert en administrateur. La configuration, le mot de passe et la tâche planifiée sont conservés.
 
 ### Modifier l'installation
 
@@ -95,10 +111,12 @@ BackupRoot
     ├── BackupMercator.log
     ├── JSON
     ├── CSV
-    ├── HTML
+    ├── HTML                            Fiches et dependances.html
     ├── RAPPORTS                        Fichiers Word et Excel
     └── ERRORS                          Diagnostic des rapports invalides
 ```
+
+Pendant une crise, commencer par le lien **Dépendances** de l'index : une recherche sur un serveur, une adresse IP ou un prestataire donne les applications touchées.
 
 <details>
 <summary><strong>Données exportées</strong></summary>
@@ -146,7 +164,8 @@ Ce test utilise votre compte. Pour tester sous SYSTEM, relancer l'installateur a
 | --- | --- |
 | `Identifiants illisibles` | Le fichier vient d'un autre serveur : relancer l'installateur |
 | `HTTP 400` à l'authentification | Identifiant ou mot de passe refusé par Mercator |
-| `HTTP 403` sur une ressource | Droit de lecture manquant pour le compte API |
+| `HTTP 403` sur une ressource | Droit de lecture manquant : voir [Droits du compte API](#droits-du-compte-api) |
+| `Jeton refuse` (`HTTP 401`) | Mercator a redémarré ou le jeton a expiré : le script se reconnecte seul |
 | `HTTP 429` | Limite de requêtes atteinte : le script attend puis recommence |
 | `Certificat non approuve` | Importer l'autorité dans le magasin de l'ordinateur local |
 | `Dossier de sauvegarde inaccessible` | Vérifier le chemin et les droits du compte `SERVEUR$` |
@@ -162,6 +181,7 @@ L'état `IGNORE` signale une ressource facultative refusée (403) ou absente de 
 
 ## Limites
 
+- Les dépendances demandent une requête par application et par serveur logique. Avec une grande cartographie, la limite de requêtes de Mercator allonge la sauvegarde.
 - Les fichiers joints aux documents ne sont pas téléchargés, seule leur liste est exportée.
 - Aucune restauration automatique dans Mercator. Cet export complète la sauvegarde de la base de données, il ne la remplace pas.
 - Les anciennes sauvegardes ne sont supprimées qu'après une sauvegarde complète. Si les sauvegardes restent partielles, surveiller l'espace disque.

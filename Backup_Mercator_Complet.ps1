@@ -152,6 +152,19 @@ function ConvertTo-HtmlText {
     if ($null -eq $Value) { return '' }
     return [Net.WebUtility]::HtmlEncode([string]$Value)
 }
+function ConvertFrom-RichText {
+    <# Texte lisible des champs mis en forme dans Mercator (<p>, <br>, listes). JSON et CSV gardent la valeur d origine. #>
+    param([AllowNull()]$Value)
+    $Tags='p|br|div|span|ul|ol|li|strong|b|em|i|u|s|a|h[1-6]|blockquote|pre|code|table|thead|tbody|tr|td|th|figure|figcaption|img|hr|sub|sup'
+    if ($Value -isnot [string] -or $Value -notmatch "(?is)^\s*<($Tags)(\s[^>]*)?/?>.*>\s*$") { return $Value }
+    $Text=[regex]::Replace($Value,'\s+',' ')
+    $Text=[regex]::Replace($Text,'(?i)<li(\s[^>]*)?>','- ')
+    $Text=[regex]::Replace($Text,'(?i)<br\s*/?>|</(p|div|li|h[1-6]|tr|blockquote|pre)>',"`n")
+    $Text=[regex]::Replace($Text,'(?i)</t[dh]>',' ')
+    $Text=[regex]::Replace($Text,"(?i)</?($Tags)(\s[^>]*)?/?>",'')
+    $Text=[Net.WebUtility]::HtmlDecode($Text)
+    return [regex]::Replace($Text,' *\n[ \n]*',"`n").Trim()
+}
 function Get-HttpStatusCode {
     param([Parameter(Mandatory=$true)][Management.Automation.ErrorRecord]$ErrorRecord)
     try { if ($null -ne $ErrorRecord.Exception.Response.StatusCode) { return [int]$ErrorRecord.Exception.Response.StatusCode } } catch {}
@@ -180,11 +193,18 @@ function Get-ErrorText {
     return $Text
 }
 function Invoke-WithRetry {
-    param([Parameter(Mandatory=$true)][scriptblock]$Operation,[Parameter(Mandatory=$true)][string]$OperationName)
+    <# Nouvelles tentatives sur erreur transitoire. RenewToken : reconnexion, une seule fois, si l API refuse le jeton (HTTP 401). #>
+    param([Parameter(Mandatory=$true)][scriptblock]$Operation,[Parameter(Mandatory=$true)][string]$OperationName,[switch]$RenewToken)
+    $Renewed=$false
     for ($Attempt=1; $Attempt -le $MaxRetryAttempts; $Attempt++) {
         try { return & $Operation }
         catch {
             $Code=Get-HttpStatusCode $_
+            if ($RenewToken -and $Code -eq 401 -and -not $Renewed) {
+                # Le jeton peut devenir invalide pendant l export, par exemple apres un redemarrage de Mercator.
+                Write-Log "Jeton refuse pour $OperationName (HTTP 401) : nouvelle authentification." 'WARNING'
+                $Renewed=$true; Connect-Mercator; $Attempt--; continue
+            }
             $Transient=($null -eq $Code)-or($Code -eq 429)-or($Code -ge 500)
             if (-not $Transient -or $Attempt -ge $MaxRetryAttempts) { throw }
             $Delay=[int][Math]::Min($MaximumRetryDelaySeconds,($InitialRetryDelaySeconds*[Math]::Pow(2,$Attempt-1))+(Get-Random -Minimum 0 -Maximum 4))
@@ -193,6 +213,37 @@ function Invoke-WithRetry {
             Start-Sleep -Seconds $Delay
         }
     }
+}
+function Connect-Mercator {
+    <# Demande un jeton a l API et le conserve dans $script:Token. #>
+    $LoginBody=$null; $Credential=$null; $Auth=$null
+    try {
+        $Credential = Get-SavedCredential $CredPath
+        $LoginBody = [Text.Encoding]::UTF8.GetBytes((@{login=$Credential.login;password=$Credential.password}|ConvertTo-Json))
+        $LoginOptions = Get-RequestOptions
+        $Auth = Invoke-WithRetry -OperationName 'authentification' -Operation {
+            Invoke-RestMethod @LoginOptions -Uri "$ApiBase/login" -Method Post -Body $LoginBody -ContentType 'application/json; charset=utf-8' -Headers @{Accept='application/json'}
+        }
+        if ($null -eq $Auth -or $null -eq $Auth.PSObject.Properties['access_token'] -or [string]::IsNullOrWhiteSpace([string]$Auth.access_token)) { throw "Aucun access_token retourne. Verifier ApiBase : $ApiBase" }
+        $script:Token = [string]$Auth.access_token
+        Write-Log 'Authentification reussie'
+    } finally { $LoginBody = $null; $Credential = $null; $Auth = $null }
+}
+function Save-ApiResponse {
+    <# Telecharge une ressource de l API dans un fichier, sans modifier la reponse. #>
+    param([Parameter(Mandatory=$true)][string]$Resource,[Parameter(Mandatory=$true)][string]$OutFile,[Parameter(Mandatory=$true)][string]$OperationName,[string]$Accept='application/json')
+    $Params = Get-RequestOptions
+    $Params.Uri = "$ApiBase/$Resource"
+    $Params.OutFile = $OutFile
+    Invoke-WithRetry -OperationName $OperationName -RenewToken -Operation {
+        Invoke-WebRequest @Params -Headers @{Authorization="Bearer $script:Token";Accept=$Accept}
+    } | Out-Null
+}
+function Read-JsonItems {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $Data = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Path,[Text.Encoding]::UTF8))
+    Get-EndpointItems $Data | Where-Object { $null -ne $_ }
 }
 function Get-EndpointItems {
     param([AllowNull()]$ApiResult)
@@ -266,7 +317,7 @@ function Get-OfficePackageType {
 
 function Get-BaseCss {
 @'
-:root{--main:#4F9B9F;--main-light:#BFDDDF;--dark:#595959;--ok:#ACE3D1;--ko:#EFB5B9;--bg:#f5f8f8;font-family:"Segoe UI",Arial,sans-serif}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#303030}header{background:var(--main);color:#fff;padding:22px 30px;border-bottom:6px solid var(--main-light)}header h1{margin:0 0 6px}main{padding:22px 30px}.toolbar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:18px}.search{flex:1 1 300px;padding:11px;border:1px solid #aab5bd;border-radius:6px}.table-wrapper{overflow:auto;background:#fff;border:1px solid #d6dde2;border-radius:8px}table{border-collapse:collapse;width:100%;font-size:13px}th{background:var(--dark);color:#fff;text-align:left;padding:10px}td{padding:9px 10px;border-bottom:1px solid #e2e7ea;vertical-align:top;word-break:break-word}tbody tr:nth-child(even){background:#f5fafa}a{color:#356f72;font-weight:700;text-decoration:none;margin-right:12px}.status-ok,.status-skip,.status-error{display:inline-block;padding:4px 9px;border-radius:12px;font-weight:700}.status-ok{background:var(--ok);color:#174f3d}.status-skip{background:#f3e2ae;color:#5c4708}.status-error{background:var(--ko);color:#6d232b}.hidden{display:none}footer{margin-top:18px;color:#63747e;font-size:12px}@media(max-width:760px){header,main{padding:15px}.table-wrapper{border:0;background:transparent}table,thead,tbody,th,td,tr{display:block}thead{position:absolute;left:-9999px}tbody tr{background:#fff;border:1px solid #d6dde2;border-radius:8px;margin-bottom:10px}td{position:relative;padding-left:43%;min-height:35px}td:before{position:absolute;left:10px;width:38%;font-weight:700;color:#356f72;content:attr(data-label)}}
+:root{--main:#4F9B9F;--main-light:#BFDDDF;--dark:#595959;--ok:#ACE3D1;--ko:#EFB5B9;--bg:#f5f8f8;font-family:"Segoe UI",Arial,sans-serif}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#303030}header{background:var(--main);color:#fff;padding:22px 30px;border-bottom:6px solid var(--main-light)}header h1{margin:0 0 6px}main{padding:22px 30px}.toolbar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:18px}.search{flex:1 1 300px;padding:11px;border:1px solid #aab5bd;border-radius:6px}.table-wrapper{overflow:auto;background:#fff;border:1px solid #d6dde2;border-radius:8px}table{border-collapse:collapse;width:100%;font-size:13px}th{background:var(--dark);color:#fff;text-align:left;padding:10px}td{padding:9px 10px;border-bottom:1px solid #e2e7ea;vertical-align:top;max-width:420px;overflow-wrap:break-word;white-space:pre-line}tbody tr:nth-child(even){background:#f5fafa}a{color:#356f72;font-weight:700;text-decoration:none;margin-right:12px}.status-ok,.status-skip,.status-error{display:inline-block;padding:4px 9px;border-radius:12px;font-weight:700}.status-ok{background:var(--ok);color:#174f3d}.status-skip{background:#f3e2ae;color:#5c4708}.status-error{background:var(--ko);color:#6d232b}.hidden{display:none}footer{margin-top:18px;color:#63747e;font-size:12px}@media(max-width:760px){header,main{padding:15px}.table-wrapper{border:0;background:transparent}table,thead,tbody,th,td,tr{display:block}thead{position:absolute;left:-9999px}tbody tr{background:#fff;border:1px solid #d6dde2;border-radius:8px;margin-bottom:10px}td{position:relative;padding-left:43%;min-height:35px}td:before{position:absolute;left:10px;width:38%;font-weight:700;color:#356f72;content:attr(data-label)}}
 '@
 }
 function New-OfflineHtmlPage {
@@ -276,12 +327,48 @@ function New-OfflineHtmlPage {
     else {
         $FlatItems=@(foreach($Item in $Items){ConvertTo-FlatObject $Item})
         $Columns=@($FlatItems|ForEach-Object{$_.PSObject.Properties.Name}|Select-Object -Unique)
-        foreach($Item in $FlatItems){$null=$Rows.AppendLine('<tr>');foreach($Column in $Columns){$P=$Item.PSObject.Properties[$Column];$V=if($null -eq $P -or $null -eq $P.Value){''}else{ConvertTo-HtmlText $P.Value};$EncodedColumn=ConvertTo-HtmlText $Column;$null=$Rows.AppendLine('<td data-label="'+$EncodedColumn+'">'+$V+'</td>')};$null=$Rows.AppendLine('</tr>')}
+        foreach($Item in $FlatItems){$null=$Rows.AppendLine('<tr>');foreach($Column in $Columns){$P=$Item.PSObject.Properties[$Column];$V=if($null -eq $P -or $null -eq $P.Value){''}else{ConvertTo-HtmlText (ConvertFrom-RichText $P.Value)};$EncodedColumn=ConvertTo-HtmlText $Column;$null=$Rows.AppendLine('<td data-label="'+$EncodedColumn+'">'+$V+'</td>')};$null=$Rows.AppendLine('</tr>')}
     }
     $Headers=@($Columns|ForEach-Object{'<th>'+(ConvertTo-HtmlText $_)+'</th>'}) -join ''
     $Title=ConvertTo-HtmlText $Endpoint
     $Html=@"
 <!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mercator - $Title</title><style>$(Get-BaseCss)</style></head><body><header><h1>Mercator : $Title</h1><p>Export du $($ExportDate.ToString('dd/MM/yyyy HH:mm:ss'))</p></header><main><div class="toolbar"><a href="../index.html">Index de crise</a><a href="../../index.html">Historique</a><a href="../JSON/$Endpoint.json">JSON</a><a href="../CSV/$Endpoint.csv">CSV</a><input id="q" class="search" placeholder="Rechercher..." oninput="f()"></div><div class="table-wrapper"><table id="t"><thead><tr>$Headers</tr></thead><tbody>$($Rows.ToString())</tbody></table></div><footer>Export Mercator hors ligne.</footer></main><script>function f(){var q=document.getElementById('q').value.toLowerCase();document.querySelectorAll('#t tbody tr').forEach(function(r){r.classList.toggle('hidden',!r.textContent.toLowerCase().includes(q));});}</script></body></html>
+"@
+    Write-Utf8File $OutputFile $Html
+}
+function Format-Minutes {
+    <# RTO et RPO sont en minutes dans l API : 240 donne 4 h. #>
+    param([AllowNull()]$Minutes)
+    if ($null -eq $Minutes -or [string]$Minutes -notmatch '^\d+$' -or [int]$Minutes -eq 0) { return '' }
+    $M=[int]$Minutes; $Parts=@()
+    if ($M -ge 1440) { $Parts+=('{0} j' -f [Math]::Floor($M/1440)) }
+    if (($M % 1440) -ge 60) { $Parts+=('{0} h' -f [Math]::Floor(($M % 1440)/60)) }
+    if ($M % 60) { $Parts+=('{0} min' -f ($M % 60)) }
+    return $Parts -join ' '
+}
+function Get-LinkedText {
+    <# Remplace la liste d identifiants d une fiche par des libelles, un par ligne. #>
+    param([AllowNull()]$Item,[string]$Property,[hashtable]$Labels)
+    if ($null -eq $Item.PSObject.Properties[$Property]) { return '' }
+    $Names=@(foreach($Id in @($Item.$Property)){ if($null -eq $Id){continue}; if($Labels.ContainsKey([string]$Id)){$Labels[[string]$Id]}else{"id $Id"} })
+    return ($Names | Sort-Object) -join "`n"
+}
+function New-DependencyTable {
+    param([string]$Title,[array]$Rows)
+    if ($Rows.Count -eq 0) { return "<h2>$Title</h2><p>Aucun &eacute;l&eacute;ment.</p>" }
+    $Columns=@($Rows[0].PSObject.Properties.Name)
+    # Le script reste en ASCII : les accents affiches passent par des entites HTML.
+    $Titles=@{'Bases de donnees'='Bases de donn&eacute;es';'Entites et contacts'='Entit&eacute;s et contacts';'Systeme'='Syst&egrave;me'}
+    $Shown=@{}; foreach($Column in $Columns){$Shown[$Column]=$(if($Titles.ContainsKey($Column)){$Titles[$Column]}else{ConvertTo-HtmlText $Column})}
+    $Html=New-Object Text.StringBuilder
+    $null=$Html.Append("<h2>$Title</h2><div class=`"table-wrapper`"><table><thead><tr>"+(@($Columns|ForEach-Object{'<th>'+$Shown[$_]+'</th>'}) -join '')+'</tr></thead><tbody>')
+    foreach($Row in $Rows){$null=$Html.Append('<tr>');foreach($Column in $Columns){$null=$Html.Append('<td data-label="'+$Shown[$Column]+'">'+(ConvertTo-HtmlText $Row.$Column)+'</td>')};$null=$Html.AppendLine('</tr>')}
+    return $Html.ToString()+'</tbody></table></div>'
+}
+function New-DependencyPage {
+    param([array]$Applications,[array]$Servers,[string]$OutputFile,[datetime]$ExportDate)
+    $Html=@"
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mercator - D&eacute;pendances</title><style>$(Get-BaseCss)</style></head><body><header><h1>D&eacute;pendances du syst&egrave;me d'information</h1><p>Export du $($ExportDate.ToString('dd/MM/yyyy HH:mm:ss'))</p></header><main><div class="toolbar"><a href="../index.html">Index de crise</a><a href="../../index.html">Historique</a><input id="q" class="search" placeholder="Application, serveur, adresse IP, prestataire..." oninput="f()"></div>$(New-DependencyTable 'Applications' $Applications)$(New-DependencyTable 'Serveurs' $Servers)<footer>Export Mercator hors ligne. RTO : dur&eacute;e d'interruption maximale. RPO : perte de donn&eacute;es maximale.</footer></main><script>function f(){var q=document.getElementById('q').value.toLowerCase();document.querySelectorAll('tbody tr').forEach(function(r){r.classList.toggle('hidden',!r.textContent.toLowerCase().includes(q));});}</script></body></html>
 "@
     Write-Utf8File $OutputFile $Html
 }
@@ -299,9 +386,10 @@ function New-CrisisIndex {
         $Class=switch($R.Status){'OK'{'status-ok'}'IGNORE'{'status-skip'}default{'status-error'}}
         $EndpointHtml=ConvertTo-HtmlText $R.Endpoint;$StatusHtml=ConvertTo-HtmlText $R.Status;$ErrorHtml=ConvertTo-HtmlText $R.Error;$LinksHtml=$Links -join ' ';$null=$Rows.AppendLine('<tr><td data-label="Endpoint">'+$EndpointHtml+'</td><td data-label="Etat"><span class="'+$Class+'">'+$StatusHtml+'</span></td><td data-label="Elements">'+[string]$R.Count+'</td><td data-label="Fichiers">'+$LinksHtml+'</td><td data-label="Observation">'+$ErrorHtml+'</td></tr>')
     }
+    $DependencyLink=$(if(@($Results|Where-Object{$_.Endpoint -eq 'dependances' -and $_.Status -eq 'OK'}).Count){'<a href="HTML/dependances.html">D&eacute;pendances</a>'}else{''})
     $Success=@($Results|Where-Object{$_.Status -eq 'OK'}).Count;$Ignored=@($Results|Where-Object{$_.Status -eq 'IGNORE'}).Count;$Failed=$Results.Count-$Success-$Ignored
     $Html=@"
-<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mercator - Index de crise</title><style>$(Get-BaseCss)</style></head><body><header><h1>Index de crise Mercator</h1><p>Export du $($EndDate.ToString('dd/MM/yyyy HH:mm:ss'))</p></header><main><div class="toolbar"><input id="q" class="search" placeholder="Rechercher..." oninput="f()"><a href="../index.html">Historique global</a><a href="synthese.csv">Synthese CSV</a></div><div class="table-wrapper"><table id="t"><thead><tr><th>Endpoint</th><th>Etat</th><th>Elements</th><th>Fichiers</th><th>Observation</th></tr></thead><tbody>$($Rows.ToString())</tbody></table></div><footer>$Success succes, $Ignored ignore(s), $Failed erreur(s). Debut $($StartDate.ToString('dd/MM/yyyy HH:mm:ss')).</footer></main><script>function f(){var q=document.getElementById('q').value.toLowerCase();document.querySelectorAll('#t tbody tr').forEach(function(r){r.classList.toggle('hidden',!r.textContent.toLowerCase().includes(q));});}</script></body></html>
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mercator - Index de crise</title><style>$(Get-BaseCss)</style></head><body><header><h1>Index de crise Mercator</h1><p>Export du $($EndDate.ToString('dd/MM/yyyy HH:mm:ss'))</p></header><main><div class="toolbar"><input id="q" class="search" placeholder="Rechercher..." oninput="f()">$DependencyLink<a href="../index.html">Historique global</a><a href="synthese.csv">Synthese CSV</a></div><div class="table-wrapper"><table id="t"><thead><tr><th>Endpoint</th><th>Etat</th><th>Elements</th><th>Fichiers</th><th>Observation</th></tr></thead><tbody>$($Rows.ToString())</tbody></table></div><footer>$Success succes, $Ignored ignore(s), $Failed erreur(s). Debut $($StartDate.ToString('dd/MM/yyyy HH:mm:ss')).</footer></main><script>function f(){var q=document.getElementById('q').value.toLowerCase();document.querySelectorAll('#t tbody tr').forEach(function(r){r.classList.toggle('hidden',!r.textContent.toLowerCase().includes(q));});}</script></body></html>
 "@
     Write-Utf8File $OutputFile $Html
 }
@@ -361,24 +449,15 @@ try {
 if ([int][Net.ServicePointManager]::SecurityProtocol -ne 0) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 }
-$LoginBody = $null; $Credential = $null
-try {
-    $Credential = Get-SavedCredential $CredPath
-    $LoginBody = [Text.Encoding]::UTF8.GetBytes((@{login=$Credential.login;password=$Credential.password}|ConvertTo-Json))
-    $LoginOptions = Get-RequestOptions
-    $Auth = Invoke-WithRetry -OperationName 'authentification' -Operation {
-        Invoke-RestMethod @LoginOptions -Uri "$ApiBase/login" -Method Post -Body $LoginBody -ContentType 'application/json; charset=utf-8' -Headers @{Accept='application/json'}
-    }
-    if ($null -eq $Auth -or $null -eq $Auth.PSObject.Properties['access_token'] -or [string]::IsNullOrWhiteSpace([string]$Auth.access_token)) { throw "Aucun access_token retourne. Verifier ApiBase : $ApiBase" }
-    $Token = [string]$Auth.access_token
-    Write-Log 'Authentification reussie'
+$Token = $null
+try { Connect-Mercator
 } catch {
     $Hint = ''
     if ($_.Exception -is [Net.WebException] -and $_.Exception.Status -eq [Net.WebExceptionStatus]::TrustFailure) {
         $Hint = ' Certificat non approuve pour ce compte : importer l autorite de certification dans le magasin de l ORDINATEUR LOCAL (certlm.msc, Autorites de certification racines de confiance), pas dans celui de l utilisateur.'
     }
     Write-Log ("Echec authentification : {0}{1}" -f (Get-ErrorText $_),$Hint) 'ERROR'; exit 1
-} finally { $LoginBody = $null; $Credential = $null; $Auth = $null }
+}
 
 if ($TestOnly) { Write-Log '=== Test reussi ==='; exit 0 }
 
@@ -410,14 +489,9 @@ foreach ($Endpoint in $Endpoints) {
     $JsonFile = Join-Path $JsonPath "$Endpoint.json"; $CsvFile = Join-Path $CsvPath "$Endpoint.csv"; $HtmlFile = Join-Path $HtmlPath "$Endpoint.html"
     try {
         Write-Log "Export API $Endpoint"
-        $Params = Get-RequestOptions
-        $Params.Uri = "$ApiBase/$Endpoint"
-        $Params.Headers = @{Authorization="Bearer $Token";Accept='application/json'}
-        $Params.OutFile = $JsonFile
         # La reponse est enregistree telle quelle : le JSON sauvegarde est exactement celui de l API.
-        Invoke-WithRetry -OperationName "API $Endpoint" -Operation { Invoke-WebRequest @Params } | Out-Null
-        $Data = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($JsonFile,[Text.Encoding]::UTF8))
-        $Items = @(Get-EndpointItems $Data | Where-Object { $null -ne $_ })
+        Save-ApiResponse -Resource $Endpoint -OutFile $JsonFile -OperationName "API $Endpoint"
+        $Items = @(Read-JsonItems $JsonFile)
         if ($Items.Count -gt 0) { @(foreach($Item in $Items){ConvertTo-FlatObject $Item}) | Export-Csv -LiteralPath $CsvFile -Delimiter ';' -NoTypeInformation -Encoding UTF8 }
         else { Write-Utf8File $CsvFile "Information`r`nAucun element retourne par API" }
         New-OfflineHtmlPage $Endpoint $Items $HtmlFile (Get-Date)
@@ -435,7 +509,57 @@ foreach ($Endpoint in $Endpoints) {
     } finally { Start-Sleep -Milliseconds $ApiDelayMilliseconds }
 }
 
-# 6. Rapports Office
+# 6. Dependances : les listes de l API ne contiennent pas les liens, il faut lire chaque fiche.
+$Begin = Get-Date
+$DetailFile = Join-Path $JsonPath 'dependances.download'
+try {
+    Write-Log 'Export des dependances'
+    $Details = @{}
+    foreach ($Resource in @('applications','logical-servers')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $JsonPath "$Resource.json") -PathType Leaf)) { throw "Liste $Resource absente : dependances impossibles a etablir." }
+        $Details[$Resource] = @(foreach ($Item in @(Read-JsonItems (Join-Path $JsonPath "$Resource.json"))) {
+            Save-ApiResponse -Resource "$Resource/$($Item.id)" -OutFile $DetailFile -OperationName "fiche $Resource/$($Item.id)"
+            Read-JsonItems $DetailFile
+            Start-Sleep -Milliseconds $ApiDelayMilliseconds
+        })
+    }
+    $Labels = @{}
+    foreach ($Resource in @('entities','processes','databases','physical-servers','applications','logical-servers')) {
+        $Labels[$Resource] = @{}
+        foreach ($Item in @(Read-JsonItems (Join-Path $JsonPath "$Resource.json"))) {
+            $Extra = ''
+            if ($Resource -eq 'entities' -and $null -ne $Item.PSObject.Properties['contact_point']) { $Extra = [string](ConvertFrom-RichText $Item.contact_point) }
+            if ($Resource -like '*-servers' -and $null -ne $Item.PSObject.Properties['address_ip']) { $Extra = [string]$Item.address_ip }
+            $Labels[$Resource][[string]$Item.id] = [string]$Item.name + $(if ([string]::IsNullOrWhiteSpace($Extra)) { '' } else { " ($($Extra.Replace("`n",', ')))" })
+        }
+    }
+    $AppRows = @($Details['applications'] | Sort-Object name | ForEach-Object { [pscustomobject][ordered]@{
+        'Application'=$_.name
+        'Processus'=Get-LinkedText $_ 'processes' $Labels['processes']
+        'Serveurs'=Get-LinkedText $_ 'logical_servers' $Labels['logical-servers']
+        'Bases de donnees'=Get-LinkedText $_ 'databases' $Labels['databases']
+        'Entites et contacts'=Get-LinkedText $_ 'entities' $Labels['entities']
+        'RTO'=$(if ($null -ne $_.PSObject.Properties['rto']) { Format-Minutes $_.rto })
+        'RPO'=$(if ($null -ne $_.PSObject.Properties['rpo']) { Format-Minutes $_.rpo })
+    } })
+    $ServerRows = @($Details['logical-servers'] | Sort-Object name | ForEach-Object { [pscustomobject][ordered]@{
+        'Serveur'=$_.name
+        'Adresse IP'=$_.address_ip
+        'Systeme'=$_.operating_system
+        'Applications'=Get-LinkedText $_ 'applications' $Labels['applications']
+        'Bases de donnees'=Get-LinkedText $_ 'databases' $Labels['databases']
+        'Serveurs physiques'=Get-LinkedText $_ 'physical_servers' $Labels['physical-servers']
+    } })
+    New-DependencyPage -Applications $AppRows -Servers $ServerRows -OutputFile (Join-Path $HtmlPath 'dependances.html') -ExportDate (Get-Date)
+    Write-Utf8File (Join-Path $JsonPath 'dependances.json') (ConvertTo-Json -InputObject $Details -Depth $JsonDepth)
+    Add-Result -Endpoint 'dependances' -Status 'OK' -Count ($AppRows.Count + $ServerRows.Count) -Begin $Begin -Json 'JSON\dependances.json' -Html 'HTML\dependances.html'
+} catch {
+    $ErrorText = Get-ErrorText $_
+    Add-Result -Endpoint 'dependances' -Status 'ERREUR' -Begin $Begin -ErrorText $ErrorText
+    Write-Log "Erreur dependances : $ErrorText" 'ERROR'
+} finally { Remove-Item -LiteralPath $DetailFile -Force -ErrorAction SilentlyContinue }
+
+# 7. Rapports Office
 foreach ($Report in $Reports) {
     Start-Sleep -Seconds $ReportDelaySeconds
     $Begin = Get-Date
@@ -443,14 +567,7 @@ foreach ($Report in $Reports) {
     $InvalidPackage = $false
     try {
         Write-Log "Export rapport $($Report.Endpoint)"
-        $Params = Get-RequestOptions
-        $Params.Uri = "$ApiBase/$($Report.Endpoint)"
-        $Params.Headers = @{
-            Authorization="Bearer $Token"
-            Accept='application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/octet-stream'
-        }
-        $Params.OutFile = $TempFile
-        Invoke-WithRetry -OperationName "rapport $($Report.Name)" -Operation { Invoke-WebRequest @Params } | Out-Null
+        Save-ApiResponse -Resource $Report.Endpoint -OutFile $TempFile -OperationName "rapport $($Report.Name)" -Accept 'application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/octet-stream'
 
         $Package = Get-OfficePackageType -Path $TempFile
         if (-not $Package.IsValid) {
@@ -481,9 +598,9 @@ foreach ($Report in $Reports) {
         }
     }
 }
-$Token = $null; $Params = $null
+$Token = $null
 
-# 7. Index, synthese et controle
+# 8. Index, synthese et controle
 $EndTime = Get-Date
 $ResultsArray = @($Results | ForEach-Object { $_ })
 $ResultsArray | Export-Csv -LiteralPath $SummaryCsvFile -Delimiter ';' -NoTypeInformation -Encoding UTF8
@@ -498,7 +615,7 @@ $Control = [ordered]@{exportDate=$EndTime.ToString('o');apiBase=$ApiBase;account
 Write-Utf8File $ControlFile ($Control | ConvertTo-Json -Depth 10)
 Write-Log "Resultat : $Success succes, $Ignored ignore(s), $Failed echec(s)"
 
-# 8. Archive
+# 9. Archive
 $OverallFailure = ($Failed -gt 0)
 $ZipCreated = $false
 if ($CreateZip) {
@@ -509,7 +626,7 @@ if ($CreateZip) {
     } catch { $OverallFailure = $true; Write-Log "Erreur ZIP : $($_.Exception.Message)" 'ERROR' }
 }
 
-# 9. Purge, seulement apres une sauvegarde complete : une serie d echecs n efface pas les bonnes sauvegardes.
+# 10. Purge, seulement apres une sauvegarde complete : une serie d echecs n efface pas les bonnes sauvegardes.
 if ($RetentionDays -gt 0) {
     if ($OverallFailure) { Write-Log 'Purge des anciennes sauvegardes reportee : cette sauvegarde est incomplete.' 'WARNING' }
     else {
