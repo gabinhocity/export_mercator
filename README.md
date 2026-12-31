@@ -8,7 +8,7 @@ Chaque exécution produit un **référentiel de crise consultable hors ligne** :
 ![Windows Server](https://img.shields.io/badge/Windows-Server-0078D4)
 ![Mercator API REST](https://img.shields.io/badge/Mercator-API%20REST-4F9B9F)
 
-📖 **Tutoriel pas à pas, avec une démonstration Mercator arrêté :** [Garder sa cartographie Mercator hors ligne pour le PCA](https://www.gabinhocity.eu/nis-2-cartographie-hors-ligne-mercator-pca/) (en ligne à partir du 15 janvier 2027)
+📖 **Tutoriel pas à pas, avec une démonstration Mercator arrêté :** [Garder sa cartographie Mercator hors ligne pour le PCA](https://www.gabinhocity.eu/nis-2-cartographie-hors-ligne-mercator-pca/) (en ligne à partir du 4 février 2027)
 
 **Sommaire** : [Fonctions](#fonctions) · [Prérequis](#prérequis) · [Installation](#installation) · [Configuration](#configuration) · [Résultat](#résultat) · [Compte SYSTEM](#compte-system) · [Dépannage](#dépannage) · [Sécurité](#sécurité) · [Limites](#limites)
 
